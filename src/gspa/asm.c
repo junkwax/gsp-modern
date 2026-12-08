@@ -163,9 +163,28 @@ static int g_depth;
 
 static void run_src(Src *src);
 
+/* 1 if the expression names a label defined by a statement read so far */
+static int label_ref(const char *a) {
+    for (const char *p = a; *p; ) {
+        if (is_ident_start((unsigned char)*p) && (p == a || !is_ident_cont((unsigned char)p[-1]))) {
+            const char *q = p; while (is_ident_cont((unsigned char)*q)) q++;
+            for (int i = 0; i < nstmts; i++)
+                if (stmts[i].label && (size_t)(q - p) == strlen(stmts[i].label) && !strncmp(stmts[i].label, p, q - p)) return 1;
+            p = q;
+        } else p++;
+    }
+    return 0;
+}
+
+void walk_probe_begin(void); void walk_probe_end(void);
 static int eval_cond(const char *a) {
     i64 v; int sv = g_quiet_err; g_quiet_err = 1;
-    const char *end; Val x; int ok = expr_eval(a, &end, &x, 0);
+    const char *end; Val x; expr_undef_seen = 0; int ok = expr_eval(a, &end, &x, 0);
+    if (expr_undef_seen && label_ref(a)) {   /* a label read above: give it its pass-1 address */
+        walk_probe_begin();
+        expr_undef_seen = 0; ok = expr_eval(a, &end, &x, 0);
+        walk_probe_end();
+    }
     g_quiet_err = sv;
     v = (ok && x.k == V_ABS) ? x.v : 0;
     return v != 0;
@@ -187,7 +206,7 @@ static int do_include(const char *arg, Src *parent) {
     char *p = buf;
     while (*p) {
         char *e = p; while (*e && *e != '\n') e++;
-        size_t l = e - p; if (l && p[l - 1] == '\r') l--;
+        size_t l = e - p; while (l && p[l - 1] == '\r') l--;
         if (n == cap) { cap *= 2; lines = xrealloc(lines, cap * sizeof *lines); }
         lines[n++] = xstrndup(p, l);
         p = *e ? e + 1 : e;
@@ -462,7 +481,7 @@ static void run_src(Src *src) {
                 if (mb) {
                     char *copy = xmalloc(ml + 1); memcpy(copy, mb, ml); copy[ml] = 0;
                     int cap = 256, n = 0; char **lines = xmalloc(cap * sizeof *lines); char *p = copy;
-                    while (*p) { char *e = p; while (*e && *e != '\n') e++; size_t l = e - p; if (l && p[l - 1] == '\r') l--;
+                    while (*p) { char *e = p; while (*e && *e != '\n') e++; size_t l = e - p; while (l && p[l - 1] == '\r') l--;
                         if (n == cap) { cap *= 2; lines = xrealloc(lines, cap * sizeof *lines); } lines[n++] = xstrndup(p, l); p = *e ? e + 1 : e; }
                     Src ls = { lines, n, 0, "macro library", 1, 0, 0, 0, 0 };
                     int save_nc = ncond; run_src(&ls); ncond = save_nc;
@@ -499,7 +518,7 @@ void pre_run(const char *srcfile) {
     char *p = buf;
     while (*p) {
         char *e = p; while (*e && *e != '\n') e++;
-        size_t l = e - p; if (l && p[l - 1] == '\r') l--;
+        size_t l = e - p; while (l && p[l - 1] == '\r') l--;
         if (n == cap) { cap *= 2; lines = xrealloc(lines, cap * sizeof *lines); }
         lines[n++] = xstrndup(p, l);
         p = *e ? e + 1 : e;

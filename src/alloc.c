@@ -52,11 +52,13 @@ static int mem_take(Memory *m, u64 a, u64 b)
 
 static u64 round_up(u64 v, u64 a) { return a > 1 ? (v + a - 1) / a * a : v; }
 
-static int mem_find(Memory *m, u64 size, u64 align, u64 block, u64 *out)
+/* align: absolute; oalign: counted from the memory's origin (inputs' alignment) */
+static int mem_find(Memory *m, u64 size, u64 align, u64 oalign, u64 block, u64 *out)
 {
     for (size_t i = 0; i < m->free_lo.n; i++) {
         u64 lo = m->free_lo.v[i], hi = m->free_hi.v[i];
         u64 a = round_up(lo, align);
+        if (oalign > 1 && a >= m->org) a = m->org + round_up(a - m->org, oalign);
         if (block) {
             if (size <= block) { if (a / block != (a + (size ? size - 1 : 0)) / block) a = round_up(a, block); }
             else a = round_up(a, block);
@@ -174,6 +176,9 @@ static void match_inputs(OSec *os)
 static u64 isec_align(const ISec *s)
 {
     int f = (int)((s->flags & STYP_ALIGN_MASK) >> STYP_ALIGN_SHIFT);
+    /* GSPLNK 6.10, measured under DOSBox: field n aligns to 2^n bits, except
+       field 1 (`.bss sym,size,2`), which aligns to 0x200 bits like field 9 */
+    if (f == 1) return 0x200;
     return f ? (u64)1 << f : 1;
 }
 
@@ -226,7 +231,8 @@ static void layout_osec(OSec *os)
 /* Find a place for `size` bits under allocation spec `al` (may be NULL). */
 static int place(OSec *u, u64 size, u64 ualign, const Alloc *al, u64 *addr_out, Memory **mem_out)
 {
-    u64 align = ualign > 1 ? ualign : 1;
+    u64 oalign = ualign > 1 ? ualign : 1;         /* the inputs': counted from the memory origin */
+    u64 align = 1;                                 /* align() in the command file: absolute */
     if (u->align > align) align = u->align;
     if (al && al->align > align) align = al->align;
     u64 block = u->block; if (al && al->block > block) block = al->block;
@@ -235,7 +241,7 @@ static int place(OSec *u, u64 size, u64 ualign, const Alloc *al, u64 *addr_out, 
         u64 a = al->addr;
         Memory *m = mem_containing(a, size ? size : 1, page);
         if (!m) { lnk_error("binding address %02llx for %.8s is outside all memory on page %d", (unsigned long long)a, u->name, page); return 0; }
-        if (align > 1 && a % align) { lnk_error("binding address %02llx incompatible with alignment for %.8s", (unsigned long long)a, u->name); return 0; }
+        if ((align > 1 && a % align) || (oalign > 1 && a % oalign)) { lnk_error("binding address %02llx incompatible with alignment for %.8s", (unsigned long long)a, u->name); return 0; }
         if (size && !mem_take(m, a, a + size)) { lnk_error("binding address %02llx for %.8s overlays another section", (unsigned long long)a, u->name); return 0; }
         *addr_out = a; *mem_out = m; return 1;
     }
@@ -244,7 +250,7 @@ static int place(OSec *u, u64 size, u64 ualign, const Alloc *al, u64 *addr_out, 
         if (!m) { lnk_error("cannot allocate %.8s in %.8s (page %d)", u->name, al->mem, page); return 0; }
         u64 a;
         if (size == 0 && !u->is_group) { *addr_out = m->org; *mem_out = m; return 1; }   /* the original parks an empty section at the memory origin */
-        if (!mem_find(m, size, align, block, &a)) {
+        if (!mem_find(m, size, align, oalign, block, &a)) {
             lnk_error("%.8s won't fit into configured memory at %02llx (page %d)", u->name, (unsigned long long)m->org, m->page);
             return 0;
         }
@@ -255,7 +261,7 @@ static int place(OSec *u, u64 size, u64 ualign, const Alloc *al, u64 *addr_out, 
         Memory *m = g_memlist.v[i];
         if (m->page != page) continue;
         u64 a;
-        if (mem_find(m, size, align, block, &a)) {
+        if (mem_find(m, size, align, oalign, block, &a)) {
             if (size) mem_take(m, a, a + size);
             *addr_out = a; *mem_out = m; return 1;
         }
@@ -274,6 +280,17 @@ static void set_leaf_addrs(OSec *k, u64 pbase, u64 vbase)
     k->paddr = pbase + k->off_in_group;
     k->vaddr = vbase + k->off_in_group;
     k->allocated = 1;
+}
+
+/* 1 if any input object was assembled for the TMS34020 (F_GSP34020, header flags 0x120) */
+static int any_obj_34020(void)
+{
+    static int known = -1;
+    if (known < 0) {
+        known = 0;
+        for (size_t i = 0; i < g_objs.n; i++) if ((g_objs.v[i]->flags & 0x0f0) == 0x020) { known = 1; break; }
+    }
+    return known;
 }
 
 static void allocate_unit(OSec *u)
@@ -301,8 +318,15 @@ static void allocate_unit(OSec *u)
     }
     u64 pa = 0, va = 0; Memory *m = NULL, *m2 = NULL;
     const Alloc *first = ld ? ld : rn;
-    /* GSPLNK aligns a section start only for align() in the command file; .align inside the inputs only places the pieces */
-    ualign = 1;
+    /* Input .align and the section start.  TMS34010 links: GSPLNK 6.10 aligns an
+       output section's start to its inputs' alignment COUNTED FROM THE MEMORY'S
+       ORIGIN (place() -> mem_find's oalign).  Mortal Kombat 2's .text follows SHADORG
+       (ends ff802720) and starts at ff802800 because DIAGDTST.OBJ's .text is aligned
+       to 0x200 bits (flags 0x920); a section at an unaligned origin stays there
+       (measured under DOSBox: org 01045010, .bss input aligned 32..1024).
+       TMS34020 links (Revolution X, commit 29c7f1d) keep the rule measured there:
+       the start is aligned only by align() in the command file. */
+    if (any_obj_34020()) ualign = 1;
     if (!place(u, size, ualign, first, &pa, &m)) {
         if (u->is_group) { for (size_t i = 0; i < u->kids.n; i++) lnk_error("section %.8s not built", u->kids.v[i]->name); }
         else lnk_error("section %.8s not built", u->name);
