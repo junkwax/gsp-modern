@@ -83,7 +83,8 @@ void write_map(void)
     for (size_t i = 0; i < g_outsecs.n; i++) {
         OSec *os = g_outsecs.v[i];
         fprintf(mf, "%-8.8s   %-2d   %08llx    %08llx     ", os->name, os->mempage, (unsigned long long)os->paddr, (unsigned long long)os->size);
-        if (os->type == ST_COPY) fprintf(mf, "COPY SECTION");
+        if (os->type == ST_DSECT) fprintf(mf, "DSECT");
+        else if (os->type == ST_COPY) fprintf(mf, "COPY SECTION");
         else if (os->type == ST_NOLOAD) fprintf(mf, "NOLOAD SECTION");
         else if (!os->initialized) fprintf(mf, "UNINITIALIZED");
         if (os->paddr != os->vaddr && os->size) fprintf(mf, "RUN ADDR = %08llx", (unsigned long long)os->vaddr);
