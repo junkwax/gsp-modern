@@ -59,7 +59,8 @@ Sym **sym_order; int nsyms_total; static int cap_order;
 
 static unsigned shash(const char *s) { unsigned h = 5381; while (*s) h = h * 33 + (unsigned char)*s++; return h % HSIZE; }
 static int ord_ctr; extern int g_walk_id_get(void);
-static Sym *touch(Sym *s) { if (s && !s->oset && g_walk_id_get() == 1) { s->oset = 1; s->order = ord_ctr++; } return s; }
+extern int g_probe;
+static Sym *touch(Sym *s) { if (s && !g_probe && !s->oset && g_walk_id_get() == 1) { s->oset = 1; s->order = ord_ctr++; } return s; }
 Sym *sym_find(const char *name) {
     for (Sym *s = htab[shash(name)]; s; s = s->hnext) if (!strcmp(s->name, name)) return s;
     return NULL;

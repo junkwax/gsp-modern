@@ -330,3 +330,87 @@ void emit_pcrel(Val *v, u64 next_pc) {
     if (g_walk_emit) { if (v->k == V_REL) add_reloc(at, v->sect, NULL, 031); else add_reloc(at, -1, v->sym, 031); }
     emit_bits((u64)(-(i64)(next_pc / 16) + v->v / 16) & 0xffff, 16);
 }
+
+/* ------------------------------------------------------------------ */
+/* Probe layout for the pre-processor.  The original GSPA resolves a .IF in its
+   single pass 1 with a live location counter, so a label read above the .IF
+   already has its pass-1 address there:
+       tab   .long a,b
+       here  .long c
+             .if  (here-tab)/32 != 2      ; original: 2, constant
+   This pre-processor sees .IF before any layout exists, so such a label was
+   undefined (0).  walk_probe_begin() runs a pass-1-like walk over the
+   statements read so far; walk_probe_end() puts back everything it touched
+   (symbols, statement results, sections, size-change counters, symbol order),
+   so the real walks run exactly as they would have without it. */
+typedef struct { SymKind kind; int sect, rel, is_def, stamp, defidx, undef_used, undef_err; i64 val, pval; Sym *alias; } PSym;
+typedef struct { int szmode, sect; u64 addr, paddr, size; } PStmt;
+int g_probe;
+extern int g_sechg[64], g_secjmp[64], g_jumps_seen;
+static PSym *p_sym; static PStmt *p_st; static int p_nsym, p_nst, p_cap_sym, p_cap_st;
+static u64 p_bits[MAXSECT_]; static int p_nrel[MAXSECT_], p_nsects;
+static int p_walk_id, p_emit, p_quiet, p_changed, p_cur_sect, p_cur_idx, p_szchg, p_szimm, p_jumps, p_pc_sect;
+static int p_sechg[64], p_secjmp[64]; static Stmt *p_cur_stmt; static u64 p_pc;
+
+void walk_probe_begin(void) {
+    sections_init();
+    if (nsyms_total > p_cap_sym) { p_cap_sym = nsyms_total * 2 + 64; p_sym = xrealloc(p_sym, p_cap_sym * sizeof *p_sym); }
+    if (nstmts > p_cap_st) { p_cap_st = nstmts * 2 + 64; p_st = xrealloc(p_st, p_cap_st * sizeof *p_st); }
+    p_nsym = nsyms_total; p_nst = nstmts;
+    for (int i = 0; i < p_nsym; i++) { Sym *s = sym_order[i]; PSym *q = &p_sym[i];
+        q->kind = s->kind; q->sect = s->sect; q->rel = s->rel; q->is_def = s->is_def; q->stamp = s->stamp; q->defidx = s->defidx;
+        q->undef_used = s->undef_used; q->undef_err = s->undef_err; q->val = s->val; q->pval = s->pval; q->alias = s->alias; }
+    for (int i = 0; i < p_nst; i++) { Stmt *t = &stmts[i]; PStmt *q = &p_st[i];
+        q->szmode = t->szmode; q->sect = t->sect; q->addr = t->addr; q->paddr = t->paddr; q->size = t->size; }
+    p_nsects = nsects;
+    for (int i = 0; i < nsects; i++) { p_bits[i] = sects[i].bits; p_nrel[i] = sects[i].nrel; }
+    p_walk_id = walk_id; p_emit = g_walk_emit; p_quiet = g_quiet_err; p_changed = g_changed; p_cur_sect = cur_sect;
+    p_cur_idx = g_cur_idx; p_szchg = g_szchg; p_szimm = g_szimm; p_jumps = g_jumps_seen; p_cur_stmt = cur_stmt;
+    p_pc = g_pc; p_pc_sect = g_pc_sect;
+    memcpy(p_sechg, g_sechg, sizeof p_sechg); memcpy(p_secjmp, g_secjmp, sizeof p_secjmp);
+
+    g_probe = 1; walk_id = 1; g_walk_emit = 0; g_quiet_err = 1; g_changed = 0;
+    for (int i = 0; i < nsects; i++) { sects[i].bits = 0; sects[i].nrel = 0; }
+    cur_sect = 0;
+    for (int i = 0; i < nstmts; i++) {
+        Stmt *st = &stmts[i];
+        cur_stmt = st; g_cur_idx = i;
+        g_pc = sects[cur_sect].bits; g_pc_sect = cur_sect;
+        st->sect = cur_sect; st->addr = g_pc;
+        int is_equ = st->op && (!strcasecmp(st->op, ".set") || !strcasecmp(st->op, ".equ"));
+        int is_us = st->op && !strcasecmp(st->op, ".usect");
+        if (st->op && !sects[cur_sect].is_bss && (sects[cur_sect].bits & 15)) {
+            const char *o = st->op;
+            if (o[0] != '.' || !strcasecmp(o, ".word") || !strcasecmp(o, ".int") || !strcasecmp(o, ".long"))
+                emit_bits(0, 16 - (int)(sects[cur_sect].bits & 15));
+            g_pc = sects[cur_sect].bits; st->addr = g_pc;
+        }
+        if (st->label && (isalnum((unsigned char)st->label[0]) || strchr("_$.?@", st->label[0])) && !is_equ && !is_us) define_label(st, st->label);
+        if (st->op) {
+            if (st->op[0] == '.') directive(st);
+            else { int id = insn_lookup(st->op); if (id >= 0) insn_emit(id, st->args, st); }
+        }
+        st->size = sects[cur_sect].bits - g_pc;
+    }
+    /* the .IF is evaluated by the caller with walk_id == 1, so the labels just
+       defined read as current, not stale */
+    cur_stmt = p_cur_stmt; g_cur_idx = -1;
+}
+
+void walk_probe_end(void) {
+    for (int i = 0; i < nsyms_total; i++) { Sym *s = sym_order[i];
+        if (i < p_nsym) { PSym *q = &p_sym[i];
+            s->kind = q->kind; s->sect = q->sect; s->rel = q->rel; s->is_def = q->is_def; s->stamp = q->stamp; s->defidx = q->defidx;
+            s->undef_used = q->undef_used; s->undef_err = q->undef_err; s->val = q->val; s->pval = q->pval; s->alias = q->alias; }
+        else { s->kind = SY_NONE; s->sect = -1; s->rel = 0; s->is_def = 0; s->stamp = 0; s->defidx = 1 << 30;
+            s->undef_used = 0; s->undef_err = 0; s->val = 0; s->pval = 0; s->alias = NULL; }
+    }
+    for (int i = 0; i < p_nst; i++) { Stmt *t = &stmts[i]; PStmt *q = &p_st[i];
+        t->szmode = q->szmode; t->sect = q->sect; t->addr = q->addr; t->paddr = q->paddr; t->size = q->size; }
+    for (int i = 0; i < nsects; i++) { sects[i].bits = i < p_nsects ? p_bits[i] : 0; sects[i].nrel = i < p_nsects ? p_nrel[i] : 0; }
+    walk_id = p_walk_id; g_walk_emit = p_emit; g_quiet_err = p_quiet; g_changed = p_changed; cur_sect = p_cur_sect;
+    g_cur_idx = p_cur_idx; g_szchg = p_szchg; g_szimm = p_szimm; g_jumps_seen = p_jumps; cur_stmt = p_cur_stmt;
+    g_pc = p_pc; g_pc_sect = p_pc_sect;
+    memcpy(g_sechg, p_sechg, sizeof p_sechg); memcpy(g_secjmp, p_secjmp, sizeof p_secjmp);
+    g_probe = 0;
+}
